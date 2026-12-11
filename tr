@@ -1,0 +1,622 @@
+#!/usr/bin/python3 -I
+# @zunder.name   Translate
+# @zunder.prefix tr
+# @zunder.glyph  
+# @zunder.help tr [src>]dst: <text> — translate, e.g. tr fr: good morning (Enter on the row sends)
+# @zunder.help tr es>fr: <text> — name the source language too
+# @zunder.help tr setup — save your Azure key and region (shown automatically when none is saved)
+import http.client, json, math, os, re, shlex, stat, sys, traceback, urllib.error, urllib.parse, urllib.request
+
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME", "")
+KEY_FILE = os.path.join(CONFIG_HOME if os.path.isabs(CONFIG_HOME) else os.path.expanduser("~/.config"), "zunder", "translate-key")
+ENDPOINT = "https://api-eur.cognitive.microsofttranslator.com"
+SETUP_URL = "https://portal.azure.com/#create/Microsoft.CognitiveServicesTextTranslation"
+API_BASE = None
+SEND = "⏎"
+KEY_PATTERN = re.compile(r"[A-Za-z0-9]{32,88}")
+REGION_PATTERN = re.compile(r"[a-z0-9]{3,30}")
+FOUND_PATTERN = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z]{2,4})?")
+WORD = re.compile(r"\w[\w'’-]*")
+COPY_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
+TITLE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
+HEADER = re.compile(r"^(?:([A-Za-z]{2})>)?([A-Za-z]{2}):(?!//)\s*(.*)$", re.S)
+NO_KEY = f"No Azure key: save it in {KEY_FILE} (key, then the region on line 2; chmod 600) or type tr setup"
+TIMEOUT = 10
+DICT_TIMEOUT = 3
+MAX_LEN = 1000
+MAX_FILE = 512
+MAX_RESPONSE = 1 << 20
+MAX_OUTPUT = 2000
+MAX_WORD = 100
+MAX_ALTERNATIVES = 4
+LOW_CONFIDENCE = 0.8
+LANGS = {
+    "it": ("it", "Italian"), "en": ("en", "English"), "es": ("es", "Spanish"), "fr": ("fr", "French"),
+    "de": ("de", "German"), "pt": ("pt-pt", "Portuguese"), "nl": ("nl", "Dutch"), "pl": ("pl", "Polish"),
+    "ru": ("ru", "Russian"), "ja": ("ja", "Japanese"), "zh": ("zh-Hans", "Chinese"), "ko": ("ko", "Korean"),
+    "tr": ("tr", "Turkish"), "sv": ("sv", "Swedish"), "da": ("da", "Danish"), "fi": ("fi", "Finnish"),
+    "el": ("el", "Greek"), "cs": ("cs", "Czech"), "ro": ("ro", "Romanian"), "hu": ("hu", "Hungarian"),
+    "uk": ("uk", "Ukrainian"), "id": ("id", "Indonesian"), "ar": ("ar", "Arabic"), "bg": ("bg", "Bulgarian"),
+    "et": ("et", "Estonian"), "lt": ("lt", "Lithuanian"), "lv": ("lv", "Latvian"), "nb": ("nb", "Norwegian"),
+    "sk": ("sk", "Slovak"), "sl": ("sl", "Slovenian"), "ca": ("ca", "Catalan"), "hr": ("hr", "Croatian"),
+    "hi": ("hi", "Hindi"), "he": ("he", "Hebrew"), "th": ("th", "Thai"), "vi": ("vi", "Vietnamese"),
+}
+DICTIONARY_CODES = {"pt": "pt"}
+ALIASES = {"no": "nb"}
+RETRY_LATER = "Azure is having trouble, try again"
+TOO_MANY = "Azure says too many requests: wait a moment"
+HTTP_ERRORS = {
+    400: "Azure refused the request (check the text and the language codes)",
+    401: f"Azure rejected the key or region (check {KEY_FILE})",
+    403: "Azure refused the request: the free quota (2,000,000 characters a month) is used up or the key is not allowed",
+    408: RETRY_LATER, 429: TOO_MANY, 500: RETRY_LATER, 502: RETRY_LATER, 503: RETRY_LATER, 504: RETRY_LATER,
+}
+UNEXPECTED = "Azure sent an unexpected answer"
+EXAMPLES = ["fr: good morning", "es>fr: buenos dias", "de: ciao a tutti", "hello", "casa"]
+
+
+class ApiError(Exception):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def row(title, subtitle, **action):
+    item = {"title": title, "subtitle": subtitle, "hint": "copy" if "copy" in action else ""}
+    if action:
+        item["action"] = action
+    return item
+
+
+def warn(msg):
+    return {"title": msg, "glyph": "", "hint": "error"}
+
+
+def loose(s):
+    return re.sub(r"[\W_]+", "", s).casefold()
+
+
+def base(code):
+    code = code.lower().split("-")[0]
+    return ALIASES.get(code, code)
+
+
+def same_language(found, target):
+    return found.lower() == "zh-hans" if target == "zh" else base(found) == target
+
+
+def parse(q):
+    match = HEADER.match(q.strip())
+    if match and not match[1] and match[2].lower() not in LANGS:
+        match = None
+    src, dst, text = (match[1], match[2], match[3]) if match else (None, None, q)
+    src, dst, text = src and src.lower(), dst and dst.lower(), text.strip()
+    for code in (src, dst):
+        if code and code not in LANGS:
+            raise ValueError(f"Unknown language {code} ({' '.join(LANGS)})")
+    if src and src == dst:
+        raise ValueError("Source and target language are the same")
+    return src, dst, text
+
+
+def load_key():
+    try:
+        fd = os.open(KEY_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise ApiError(NO_KEY) from None
+    except OSError as e:
+        raise ApiError(f"Cannot open {KEY_FILE}: {e.strerror}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ApiError(f"{KEY_FILE} is not a regular file")
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ApiError(f"{KEY_FILE} must belong to you and be readable only by you (chmod 600)")
+        data = os.read(fd, MAX_FILE + 1)
+    finally:
+        os.close(fd)
+    parts = data.decode("utf-8-sig", "replace").split()
+    if len(data) > MAX_FILE or not 1 <= len(parts) <= 2 or not KEY_PATTERN.fullmatch(parts[0]):
+        raise ApiError(f"{KEY_FILE} must hold the Azure key, then the region (optional) on line 2")
+    if len(parts) == 2 and not REGION_PATTERN.fullmatch(parts[1]):
+        raise ApiError(f"The region on line 2 of {KEY_FILE} looks wrong (for example westeurope)")
+    return parts[0], parts[1] if len(parts) == 2 else None
+
+
+def save_key(key, region):
+    folder = os.path.dirname(KEY_FILE)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
+    tmp = f"{KEY_FILE}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(key + (f"\n{region}" if region else "") + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, KEY_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def setup(rest, send):
+    if not rest:
+        return [row("Create a Translator Resource",
+                     "opens the Azure portal: tier Free F0, then copy Key 1 and Location/Region from Keys and Endpoint",
+                     run="xdg-open " + shlex.quote(SETUP_URL)),
+                row("Paste Your Key",
+                     "fills tr setup: paste Key 1, then the region (e.g. westeurope; omit it for a global resource), then Enter",
+                     fill="tr setup ")]
+    parts = rest.split()
+    key, region = parts[0], (parts[1].lower() if len(parts) == 2 else None)
+    if len(parts) > 2 or not KEY_PATTERN.fullmatch(key) or region and not REGION_PATTERN.fullmatch(region):
+        return [row("Paste your Azure key here",
+                     "32-88 letters and digits, then the region if not global (e.g. westeurope); to translate the word: tr it: setup",
+                     fill="tr setup ")]
+    if not send:
+        return [row("Save This Key", f"region {region}" if region else "no region (global resource)",
+                     fill=f"tr setup {key}{' ' + region if region else ''}{SEND}")]
+    try:
+        save_key(key, region)
+    except OSError as e:
+        return [warn(f"Cannot save {KEY_FILE}: {e.strerror or e}")]
+    return [row("Azure key saved", f"{KEY_FILE} · Enter goes back to tr", fill="tr ")]
+
+
+def url(path, params):
+    return f"{API_BASE or ENDPOINT}{path}?{urllib.parse.urlencode([('api-version', '3.0')] + params)}"
+
+
+def call(path, params, credentials, payload, timeout=TIMEOUT):
+    key, region = credentials
+    headers = {"Ocp-Apim-Subscription-Key": key, "Content-Type": "application/json; charset=UTF-8", "User-Agent": "zunder-tr"}
+    if region:
+        headers["Ocp-Apim-Subscription-Region"] = region
+    request = urllib.request.Request(url(path, params), data=json.dumps(payload).encode(), method="POST", headers=headers)
+    try:
+        with OPENER.open(request, timeout=timeout) as response:
+            return json.loads(response.read(MAX_RESPONSE))
+    except urllib.error.HTTPError as e:
+        raise ApiError(HTTP_ERRORS.get(e.code, f"Azure error {e.code}")) from None
+    except (OSError, http.client.HTTPException) as e:
+        raise ApiError(f"Azure unreachable: {str(getattr(e, 'reason', e))[:80]}") from None
+    except (ValueError, RecursionError):
+        raise ApiError("Azure sent an unreadable answer") from None
+
+
+def translate_once(credentials, text, src, target):
+    params = [("to", LANGS[target][0])] + ([("from", LANGS[src][0])] if src else [])
+    data = call("/translate", params, credentials, [{"Text": text}])
+    try:
+        result = data[0]
+        out = result["translations"][0]["text"]
+        detected = result.get("detectedLanguage")
+        found, score = (LANGS[src][0], 1.0) if detected is None else (detected["language"], detected.get("score"))
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise ApiError(UNEXPECTED) from None
+    if not isinstance(out, str) or not isinstance(found, str) or not FOUND_PATTERN.fullmatch(found):
+        raise ApiError(UNEXPECTED)
+    if len(out) > MAX_OUTPUT:
+        out = out[:MAX_OUTPUT] + "…"
+    return out, found, float(score) if type(score) is float and math.isfinite(score) else 0.0
+
+
+def alternative_row(entry, taken):
+    try:
+        raw = entry["displayTarget"]
+        title = TITLE_CONTROL.sub(" ", raw).strip()[:MAX_OUTPUT]
+        if not title or title.casefold() in taken:
+            return None
+        tag = entry.get("posTag")
+        tag = TITLE_CONTROL.sub(" ", tag).strip().lower()[:12] if isinstance(tag, str) else ""
+        confidence = entry.get("confidence")
+        detail = [tag or "word"] + ([f"{round(confidence * 100)}%"] if type(confidence) is float and 0 <= confidence <= 1 else [])
+        taken.add(title.casefold())
+        return row(title, " · ".join(detail + ["dictionary"]), copy=COPY_CONTROL.sub(" ", raw).strip()[:MAX_OUTPUT])
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def alternatives(credentials, source, target, text, taken):
+    if "en" not in (source, target) or source not in LANGS:
+        return [], False
+    params = [("from", DICTIONARY_CODES.get(source, LANGS[source][0])), ("to", DICTIONARY_CODES.get(target, LANGS[target][0]))]
+    try:
+        data = call("/dictionary/lookup", params, credentials, [{"Text": text}], DICT_TIMEOUT)
+    except ApiError as e:
+        return [warn(f"Alternatives unavailable: {e}")], True
+    try:
+        entries = list(data[0]["translations"])
+    except (KeyError, IndexError, TypeError):
+        return [], True
+    rows = []
+    for entry in entries:
+        item = alternative_row(entry, taken)
+        if item:
+            rows.append(item)
+        if len(rows) == MAX_ALTERNATIVES:
+            break
+    return rows, True
+
+
+def run(credentials, src, dst, text):
+    target, requests = dst or "it", 1
+    out, found, score = translate_once(credentials, text, src, target)
+    weak = not src and score < LOW_CONFIDENCE
+    if not dst and base(found) == "it":
+        target, requests = "en", 2
+        out, found, _ = translate_once(credentials, text, "it", target)
+    if same_language(found, target):
+        raise ApiError(f"Text already looks like {LANGS[target][1]}")
+    title = TITLE_CONTROL.sub(" ", out).strip()
+    if not title:
+        raise ApiError("Azure returned nothing")
+    extra, looked_up = alternatives(credentials, base(found), target, text, {title.casefold(), text.casefold()}) \
+        if WORD.fullmatch(text) and len(text) <= MAX_WORD else ([], False)
+    requests += looked_up
+    notes = ["Azure"] + ([f"{requests} requests"] if requests > 1 else [])
+    notes += ["unchanged: use xx>yy: if the language was misread"] if loose(title) == loose(text) else []
+    notes += ["weak language guess: use xx>yy: if it is wrong"] if weak else []
+    return [row(title, f"{found.lower()} → {target} · {' · '.join(notes)}", copy=COPY_CONTROL.sub(" ", out).strip())] + extra
+
+
+def start_rows():
+    return [row(f"tr {example}", "example", fill=f"tr {example}") for example in EXAMPLES]
+
+
+def answer(q):
+    send = q.endswith(SEND)
+    body = q.strip().removesuffix(SEND).strip()
+    kw, _, rest = body.partition(" ")
+    if kw.lower() == "setup":
+        return setup(rest.strip(), send)
+    if not body:
+        try:
+            load_key()
+        except ApiError:
+            return setup("", False)
+        return start_rows()
+    try:
+        src, dst, text = parse(body)
+        if not text:
+            return [warn(f"Type the text to translate into {LANGS[dst][1]}")]
+        if not any(c.isalpha() for c in text):
+            return [warn("Nothing to translate (no letters)")]
+        if len(text) > MAX_LEN:
+            return [warn(f"Too long ({len(text)} > {MAX_LEN} characters: every character counts against your 2,000,000 a month)")]
+        credentials = load_key()
+        if not send:
+            target = f"into {LANGS[dst][1]}" if dst else "into Italian (English if it is Italian)"
+            detail = f"Enter translates {target} with Azure Translator: sends the text, billed per character (+1 request for a single word)"
+            return [row(f"Translate: {TITLE_CONTROL.sub(' ', text)}", detail, fill=f"tr {body}{SEND}")]
+        return run(credentials, src, dst, text)
+    except (ValueError, ApiError) as e:
+        return [warn(str(e))]
+
+
+def selftest():
+    import http.server, tempfile, threading
+
+    dictionary_ok = {"en", "it", "fr", "es", "pt", "zh-Hans", "de"}
+
+    class Mock(http.server.BaseHTTPRequestHandler):
+        requests, script = [], []
+
+        def serve(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            split = urllib.parse.urlsplit(self.path)
+            query = urllib.parse.parse_qs(split.query)
+            Mock.requests.append((self.command, split.path, query, dict(self.headers), json.loads(body) if body else None))
+            status, payload = Mock.script.pop(0) if Mock.script else (599, {})
+            if split.path == "/dictionary/lookup":
+                pair = {query.get("from", [""])[0], query.get("to", [""])[0]}
+                if "en" not in pair or not pair <= dictionary_ok:
+                    status, payload = 400, {}
+            if split.path == "/translate" and "from" in query and isinstance(payload, list):
+                payload = [{k: v for k, v in item.items() if k != "detectedLanguage"} for item in payload]
+            if status == -1:
+                self.close_connection = True
+                self.wfile.write(b"garbage\r\n\r\n")
+                return
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/followed")
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        do_POST = serve
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Mock)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    global API_BASE, KEY_FILE
+    key, region = "0123456789abcdef0123456789abcdef", "westeurope"
+    folder = tempfile.TemporaryDirectory()
+    API_BASE, KEY_FILE = f"http://127.0.0.1:{server.server_port}", os.path.join(folder.name, "translate-key")
+
+    def translation(text, found=None, score=0.99):
+        item = {"translations": [{"to": "xx", "text": text}]}
+        if found:
+            item["detectedLanguage"] = {"language": found, "score": score}
+        return (200, [item])
+
+    def dictionary(*entries):
+        return (200, [{"normalizedSource": "x", "translations": [{"displayTarget": w, "posTag": "NOUN", "confidence": c} for w, c in entries]}])
+
+    def script(*answers):
+        Mock.requests.clear()
+        Mock.script[:] = list(answers)
+
+    def ask(q):
+        rows = answer(q)
+        assert rows and all(isinstance(r.get("title"), str) and r["title"] for r in rows), rows
+        assert all("action" not in r or r["action"] for r in rows), f"a row with an empty action breaks zunder: {rows}"
+        assert key not in json.dumps(rows), "the key must never appear in any output"
+        assert not Mock.script, f"scripted answers were never requested: {Mock.script}"
+        return rows
+
+    def titles(q):
+        return [r["title"] for r in ask(q)]
+
+    def check(q, expected):
+        assert titles(q) == expected, (q, titles(q))
+
+    def check_error(q, prefix):
+        try:
+            parse(q)
+        except ValueError as e:
+            assert str(e).startswith(prefix), (q, str(e))
+        else:
+            raise AssertionError(f"no error for {q!r}")
+
+    def write_key(content, mode=0o600):
+        if os.path.lexists(KEY_FILE):
+            os.chmod(KEY_FILE, 0o600)
+            os.remove(KEY_FILE)
+        with open(KEY_FILE, "wb") as f:
+            f.write(content)
+        os.chmod(KEY_FILE, mode)
+
+    def last():
+        method, path, query, headers, body = Mock.requests[-1]
+        return path, query, headers, body
+
+    assert parse("fr: hello") == (None, "fr", "hello") and parse("ES>FR: ciao") == ("es", "fr", "ciao")
+    assert parse("hello world") == (None, None, "hello world") and parse("ok: fine") == (None, None, "ok: fine")
+    assert parse("it://x") == (None, None, "it://x") and parse("fr:") == (None, "fr", "")
+    assert parse("ca: hello") == (None, "ca", "hello") and parse("no: thanks") == (None, None, "no: thanks")
+    check_error("it>xx: hi", "Unknown language xx")
+    check_error("it>it: ciao", "Source and target")
+    assert base("zh-Hant") == "zh" and base("no") == "nb" and same_language("zh-Hans", "zh") and not same_language("zh-Hant", "zh")
+    assert same_language("pt", "pt") and not same_language("pt", "en") and loose("Ciao!") == loose("ciao")
+    assert url("/translate", [("to", "it")]) == f"{API_BASE}/translate?api-version=3.0&to=it"
+    saved, API_BASE = API_BASE, None
+    assert url("/translate", [("to", "it")]) == f"{ENDPOINT}/translate?api-version=3.0&to=it" and ENDPOINT.startswith("https://api-eur.")
+    API_BASE = saved
+
+    assert titles(f"fr: hello{SEND}")[0].startswith("No Azure key: save it in")
+
+    skey = "fedcba9876543210fedcba9876543210"  # not `key`: ask() still guards the Azure mock key
+    guide = ask("setup")
+    assert [r["action"] for r in guide] == [{"run": "xdg-open " + shlex.quote(SETUP_URL)}, {"fill": "tr setup "}], guide
+    assert ask("") == guide == ask(SEND), "no key yet: bare tr shows the setup guide directly, no extra row"
+    assert ask("SETUP ") == guide == ask(f"setup{SEND}"), "case-insensitive; a bare send is still the guide"
+    for bad in ("short", "k" * 89, skey + "!", skey + " ab", skey + " west-europe", skey + " westeurope x"):
+        assert titles(f"setup {bad}") == ["Paste your Azure key here"] == titles(f"setup {bad}{SEND}"), bad
+    assert ask(f"setup {skey}")[0]["action"] == {"fill": f"tr setup {skey}{SEND}"}
+    pending = ask(f"setup  {skey}   WestEurope")
+    assert pending[0]["title"] == "Save This Key" and pending[0]["action"] == {"fill": f"tr setup {skey} westeurope{SEND}"}, pending
+    assert not os.path.lexists(KEY_FILE), "neither a preview nor an invalid key may write"
+    saved = ask(f"setup {skey} westeurope{SEND}")
+    assert saved == [row("Azure key saved", f"{KEY_FILE} · Enter goes back to tr", fill="tr ")] and skey not in json.dumps(saved), saved
+    assert load_key() == (skey, "westeurope") and stat.S_IMODE(os.lstat(KEY_FILE).st_mode) == 0o600
+    assert os.listdir(folder.name) == ["translate-key"], "no temp file left behind"
+    os.chmod(folder.name, 0o755)
+    ask(f"setup {skey} westeurope{SEND}")
+    assert stat.S_IMODE(os.stat(folder.name).st_mode) == 0o700, "save_key must tighten an already-existing, looser config dir"
+    assert titles(f"setup {skey}") == ["Save This Key"], "setup stays reachable once a key is saved (house rule)"
+    write_key(b"junk", 0o644)
+    ask(f"setup {skey}{SEND}")
+    assert load_key() == (skey, None), "re-saving replaces the whole file and repairs its mode"
+    os.remove(KEY_FILE)
+    decoy = os.path.join(folder.name, "decoy")
+    with open(decoy, "w") as f:
+        f.write("keep")
+    os.symlink(decoy, KEY_FILE)
+    ask(f"setup {skey}{SEND}")
+    assert not os.path.islink(KEY_FILE) and open(decoy).read() == "keep", "replaces a symlink, never writes through it"
+    os.remove(decoy)
+    os.remove(KEY_FILE)
+    os.mkdir(KEY_FILE)
+    assert titles(f"setup {skey}{SEND}")[0].startswith(f"Cannot save {KEY_FILE}")
+    assert os.listdir(folder.name) == ["translate-key"], "a failed save cleans up its temp file"
+    os.rmdir(KEY_FILE)
+
+    write_key((key + "\n" + region + "\n").encode(), 0o644)
+    assert "must belong to you and be readable only by you" in titles(f"fr: hello{SEND}")[0]
+    for bad, message in ((b"short", "must hold the Azure key"), (b"\xff\xfe\x00 binary", "must hold the Azure key"),
+                         ((key + " a b").encode(), "must hold the Azure key"), (b"", "must hold the Azure key"),
+                         ((key + " WestEurope").encode(), "region on line 2"), (b" " * 600 + key.encode(), "must hold the Azure key"),
+                         (key.encode() + b"\nwest" + b" " * 600 + b"junk", "must hold the Azure key")):
+        write_key(bad)
+        assert message in titles(f"fr: hello{SEND}")[0], (bad[:20], titles(f"fr: hello{SEND}"))
+    os.remove(KEY_FILE)
+    os.mkdir(KEY_FILE)
+    assert "is not a regular file" in titles(f"fr: hello{SEND}")[0]
+    os.rmdir(KEY_FILE)
+    os.mkfifo(KEY_FILE, 0o600)
+    assert "is not a regular file" in titles(f"fr: hello{SEND}")[0], "a FIFO must not hang the plugin"
+    os.remove(KEY_FILE)
+    write_key(key.encode())
+    os.rename(KEY_FILE, KEY_FILE + ".real")
+    os.symlink(KEY_FILE + ".real", KEY_FILE)
+    assert "Cannot open" in titles(f"fr: hello{SEND}")[0], "a symlinked key file must be refused"
+    os.remove(KEY_FILE)
+    os.rename(KEY_FILE + ".real", KEY_FILE)
+    write_key(b"\xef\xbb\xbf" + key.encode() + b"\r\n" + region.encode() + b"\r\n")
+
+    script()
+    gate = ask("fr: good morning")
+    detail = "Enter translates into French with Azure Translator: sends the text, billed per character (+1 request for a single word)"
+    assert gate == [row("Translate: good morning", detail, fill=f"tr fr: good morning{SEND}")], gate
+    assert ask("hello")[0]["subtitle"].startswith("Enter translates into Italian (English if it is Italian)")
+    assert titles("it: setup") == ["Translate: setup"], "the word itself is still translatable with a header"
+    assert ask("a\nb")[0]["title"] == "Translate: a b"
+    for typed in ("hello!", "hello!!!", f"fr: hello{SEND} ", f"fr: hello{SEND}  "):
+        assert titles(typed)[0].startswith("Translate: "), typed
+    assert answer("") == start_rows() == answer(SEND) and len(start_rows()) == len(EXAMPLES)
+    assert all(not r["action"]["fill"].endswith(SEND) for r in start_rows()), "examples must go through the Translate: row"
+    check("fr:", ["Type the text to translate into French"])
+    check("😀", ["Nothing to translate (no letters)"])
+    assert titles("x" * (MAX_LEN + 1))[0].startswith(f"Too long ({MAX_LEN + 1} > {MAX_LEN} characters")
+    assert Mock.requests == [], "no request may be made until the query ends with the send marker"
+
+    script(translation("Bonjour", "en"))
+    good = ask(f"fr: good morning{SEND}")
+    assert good == [row("Bonjour", "en → fr · Azure", copy="Bonjour")], good
+    path, query, headers, body = last()
+    assert (path, query, body) == ("/translate", {"api-version": ["3.0"], "to": ["fr"]}, [{"Text": "good morning"}]), Mock.requests
+    assert headers["Ocp-Apim-Subscription-Key"] == key and headers["Ocp-Apim-Subscription-Region"] == region and len(Mock.requests) == 1
+    assert headers["Content-Type"] == "application/json; charset=UTF-8"
+    write_key(key.encode())
+    script(translation("Bonjour", "en"))
+    ask(f"fr: good morning{SEND}")
+    assert "Ocp-Apim-Subscription-Region" not in last()[2], "no region line, no region header"
+    write_key((key + "\n" + region + "\n").encode())
+
+    script(translation("Ciao", "en"))
+    check(f"hello world{SEND}", ["Ciao"])
+    assert last()[1]["to"] == ["it"] and "from" not in last()[1] and len(Mock.requests) == 1
+    script(translation("Ciao a tutti", "it"), translation("Hello everyone", "it"))
+    italian = ask(f"ciao a tutti{SEND}")
+    assert [r["title"] for r in italian] == ["Hello everyone"] and italian[0]["subtitle"] == "it → en · Azure · 2 requests", italian
+    assert [(r[2]["to"], r[2].get("from")) for r in Mock.requests] == [(["it"], None), (["en"], ["it"])], Mock.requests
+    script(translation("Ciao", "it"), (429, ""))
+    check(f"ciao ciao{SEND}", [TOO_MANY])
+    assert len(Mock.requests) == 2
+    script(translation("casa casa", "es"))
+    assert "unchanged: use xx>yy:" in ask(f"casa casa{SEND}")[0]["subtitle"]
+    script(translation("Casa.", "es"))
+    assert "unchanged: use xx>yy:" in ask(f"casa{SEND}")[0]["subtitle"], "punctuation must not hide an echoed answer"
+    script(translation("Ciao a tutti", "en", 0.3))
+    assert "weak language guess" in ask(f"hello everyone{SEND}")[0]["subtitle"]
+    script(translation("Ciao a tutti", "en", "high"))
+    assert "weak language guess" in ask(f"hello everyone{SEND}")[0]["subtitle"], "a non-numeric score counts as weak"
+    script(translation("Bonjour à tous"))
+    explicit = ask(f"es>fr: hola a todos{SEND}")
+    assert [r["title"] for r in explicit] == ["Bonjour à tous"] and explicit[0]["subtitle"] == "es → fr · Azure", explicit
+    assert last()[1]["from"] == ["es"] and len(Mock.requests) == 1
+    script(translation("Здравей", "en"))
+    check(f"bg: hello again{SEND}", ["Здравей"])
+    script(translation("Olá de novo", "en"))
+    check(f"pt: hello again{SEND}", ["Olá de novo"])
+    assert last()[1]["to"] == ["pt-pt"]
+    script(translation("你好", "en"))
+    ask(f"zh: hello again{SEND}")
+    assert last()[1]["to"] == ["zh-Hans"]
+    script(translation("你好吗", "zh-Hant"))
+    check(f"zh: 你好嗎{SEND}", ["你好吗"])
+    for code, found, name in (("en", "en", "English"), ("pt", "pt", "Portuguese"), ("zh", "zh-Hans", "Chinese")):
+        script(translation("same", found))
+        check(f"{code}: hello again{SEND}", [f"Text already looks like {name}"])
+    script(translation("Ciao", "no"))
+    check(f"nb: hello again{SEND}", ["Text already looks like Norwegian"])
+    script(translation("Bon\njour‮", "en"))
+    flat = ask(f"fr: hello again{SEND}")[0]
+    assert flat["title"] == "Bon jour" and flat["action"]["copy"] == "Bon\njour", flat
+    for blank in (" ", "‮", "\x01\x02", ""):
+        script(translation(blank, "en"))
+        check(f"fr: hello again{SEND}", ["Azure returned nothing"])
+    script(translation("Bonjour", "x y"))
+    check(f"fr: hello again{SEND}", [UNEXPECTED])
+    script(translation("x" * 2500, "en"))
+    long_row = ask(f"fr: hello again{SEND}")[0]
+    assert long_row["title"] == "x" * MAX_OUTPUT + "…", "truncation must be visible"
+
+    script(translation("house", "it"), translation("house", "it"), dictionary(("home", 0.4), ("House", 0.5), ("household", 0.1)))
+    word = ask(f"casa{SEND}")
+    assert [r["title"] for r in word] == ["house", "home", "household"], word
+    assert word[0]["subtitle"] == "it → en · Azure · 3 requests", word
+    assert word[1]["subtitle"] == "noun · 40% · dictionary" and word[1]["action"] == {"copy": "home"}, word
+    assert [r[1] for r in Mock.requests] == ["/translate", "/translate", "/dictionary/lookup"]
+    assert last()[1]["from"] == ["it"] and last()[1]["to"] == ["en"] and last()[3] == [{"Text": "casa"}]
+    script(translation("ciao", "en"), dictionary(("hi", 0.3), ("hello", 0.6)))
+    english = ask(f"hello{SEND}")
+    assert [r["title"] for r in english] == ["ciao", "hi"] and english[0]["subtitle"] == "en → it · Azure · 2 requests", english
+    script(translation("salut", "it"))
+    assert titles(f"fr: ciao{SEND}") == ["salut"] and len(Mock.requests) == 1, "no dictionary call when neither side is English"
+    script(translation("olá", "en"), dictionary(("oi", 0.2)))
+    check(f"pt: hello{SEND}", ["olá", "oi"])
+    assert last()[1]["to"] == ["pt"], "the dictionary uses its own Portuguese code"
+    script(translation("你好", "en"), dictionary(("您好", 0.2)))
+    check(f"zh: hello{SEND}", ["你好", "您好"])
+    assert last()[1]["to"] == ["zh-Hans"]
+    script(translation("house", "it"), translation("house", "it"), dictionary(*[(f"w{i}", 0.1) for i in range(9)]))
+    assert len(ask(f"casa{SEND}")) == 1 + MAX_ALTERNATIVES
+    script(translation("house", "it"), translation("house", "it"), (403, ""))
+    assert titles(f"casa{SEND}") == ["house", f"Alternatives unavailable: {HTTP_ERRORS[403]}"]
+    script(translation("house", "it"), translation("house", "it"), (200, {"translations": []}))
+    check(f"casa{SEND}", ["house"])
+    script(translation("house", "it"), translation("house", "it"), (200, [{"translations": []}]))
+    check(f"casa{SEND}", ["house"])
+    script(translation("house", "it"), translation("house", "it"), (200, "not a list"))
+    check(f"casa{SEND}", ["house"])
+    messy = {"translations": [None, 7, "x", {"displayTarget": 5}, {"displayTarget": "‮"}, {"displayTarget": ""},
+                              {"displayTarget": "home", "confidence": float("nan"), "posTag": None},
+                              {"displayTarget": "household", "confidence": True, "posTag": "\x1b[31mnoun\n" + "z" * 40},
+                              {"displayTarget": "a\nb", "confidence": float("inf")}, {"displayTarget": "HOME", "confidence": 0.5},
+                              {"displayTarget": "neg", "confidence": -0.5}, {"displayTarget": "big", "confidence": 5.0}]}
+    script(translation("house", "it"), translation("house", "it"), (200, [messy]))
+    rows = ask(f"casa{SEND}")
+    assert [r["title"] for r in rows] == ["house", "home", "household", "a b", "neg"], rows
+    assert rows[1]["subtitle"] == "word · dictionary" and rows[3]["action"] == {"copy": "a\nb"} and len(rows[2]["subtitle"]) < 40, rows
+    assert not any("%" in r["subtitle"] for r in rows[1:]), f"NaN, Infinity and booleans are not a confidence: {rows}"
+    script(translation("Hello there", "it"), translation("Hello there", "it"))
+    check(f"ciao a tutti{SEND}", ["Hello there"])
+    assert len(Mock.requests) == 2, "a phrase must not trigger a dictionary lookup"
+
+    for status, expected in [(401, HTTP_ERRORS[401]), (403, HTTP_ERRORS[403]), (429, TOO_MANY), (500, RETRY_LATER), (502, RETRY_LATER),
+                             (504, RETRY_LATER), (408, RETRY_LATER), (400, HTTP_ERRORS[400]), (418, "Azure error 418"), (302, "Azure error 302")]:
+        script((status, {}))
+        check(f"fr: hello again{SEND}", [expected])
+        assert len(Mock.requests) == 1, "a redirect or error must not be followed or retried"
+    assert HTTP_ERRORS[401].startswith("Azure rejected the key or region (check ") and "free quota" in HTTP_ERRORS[403]
+    script((-1, {}))
+    assert titles(f"fr: hello again{SEND}")[0].startswith("Azure unreachable"), "a garbage status line must become a row"
+    for broken in ({"translations": []}, [], [{}], [{"translations": []}], [{"translations": [{"text": 5}]}], [{"translations": [None]}], "text"):
+        script((200, broken))
+        check(f"fr: hello again{SEND}", [UNEXPECTED])
+
+    server.shutdown()
+    server.server_close()
+    assert titles(f"fr: hello again{SEND}")[0].startswith("Azure unreachable"), titles(f"fr: hello again{SEND}")
+    print("tr selftest ok")
+
+
+def main(argv):
+    if argv[1:] == ["--selftest"] and sys.stdout.isatty():
+        return selftest()
+    try:
+        items = answer(" ".join(argv[1:]))
+    except Exception as e:
+        traceback.print_exc()
+        items = [warn(f"{type(e).__name__}: {str(e)[:120]}")]
+    for item in items:
+        print(json.dumps(item))
+
+
+if __name__ == "__main__":
+    main(sys.argv)
